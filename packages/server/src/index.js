@@ -17,7 +17,7 @@ const INPUT_BUTTON_LEFT = 1 << 3;
 const INPUT_BUTTON_RIGHT = 1 << 4;
 const SIMULATION_CONFIG = {
   gravity: 24.0,
-  jumpSpeed: 8.0,
+  jumpSpeed: 10.5,
   jumpCooldownSeconds: 0.35,
   groundY: 0,
   maxAcceleration: 55.0,

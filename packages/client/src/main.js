@@ -15,9 +15,27 @@ const DEFAULT_AVATAR_PATTERN = "stripes";
 const MAX_PITCH = THREE.MathUtils.degToRad(75);
 const FACE_PITCH_UP_BIAS = THREE.MathUtils.degToRad(4);
 const LOOK_AHEAD_DISTANCE = 16.0;
+const THIRD_PERSON_FOV = 62;
+const FIRST_PERSON_FOV = 75;
 const INPUT_SEND_HZ = 20;
 const INPUT_SEND_DT = 1 / INPUT_SEND_HZ;
 const INTERPOLATION_BACK_TICKS = 2;
+const THIRD_PERSON_DISTANCE = 6.0;
+const THIRD_PERSON_HEIGHT = 2.4;
+const THIRD_PERSON_TARGET_OFFSET_Y = 0.0;
+const THIRD_PERSON_MIN_TARGET_OFFSET_Y = 0.45;
+const THIRD_PERSON_MIN_DISTANCE = 1.8;
+const THIRD_PERSON_COLLISION_STEP = 0.1;
+const THIRD_PERSON_OBSTRUCTION_STEPS = 28;
+const THIRD_PERSON_LIFT_STEP = 0.12;
+const THIRD_PERSON_MAX_LIFT = 1.8;
+const THIRD_PERSON_CAMERA_COLLISION_RADIUS = 0.35;
+const THIRD_PERSON_GROUND_CLEARANCE = 0.2;
+const THIRD_PERSON_AVATAR_CLEARANCE = 0.35;
+const THIRD_PERSON_LOCAL_AVATAR_CLEARANCE = 0.25;
+const THIRD_PERSON_RAYCAST_MARGIN = THIRD_PERSON_CAMERA_COLLISION_RADIUS + THIRD_PERSON_GROUND_CLEARANCE;
+const THIRD_PERSON_RAYCAST_NEAR = 0.02;
+const THIRD_PERSON_MIN_FOLLOW_DISTANCE = 0.7;
 const INPUT_BUTTON_JUMP = 1 << 0;
 const INPUT_BUTTON_FORWARD = 1 << 1;
 const INPUT_BUTTON_BACKWARD = 1 << 2;
@@ -31,7 +49,7 @@ scene.background = new THREE.Color(0x87c9ff);
 scene.fog = new THREE.Fog(0x87c9ff, 80, 420);
 
 const camera = new THREE.PerspectiveCamera(
-  75,
+  FIRST_PERSON_FOV,
   window.innerWidth / window.innerHeight,
   0.1,
   1000,
@@ -145,11 +163,22 @@ const net = {
 
 const cameraTarget = new THREE.Vector3();
 const lookDirection = new THREE.Vector3();
+const thirdPersonOffset = new THREE.Vector3();
+const thirdPersonTarget = new THREE.Vector3();
+const thirdPersonCameraCandidate = new THREE.Vector3();
+const thirdPersonLine = new THREE.Vector3();
+const thirdPersonLineDirection = new THREE.Vector3();
+const thirdPersonLineSample = new THREE.Vector3();
+const thirdPersonClosestPoint = new THREE.Vector3();
+const thirdPersonAvatarCenter = new THREE.Vector3();
 const rollDelta = new THREE.Vector3();
 const rollAxis = new THREE.Vector3();
 const rollQuat = new THREE.Quaternion();
+const terrainRaycaster = new THREE.Raycaster();
+let thirdPersonHeightLift = 0;
 let dragLookActive = false;
 let hasEverCapturedPointer = false;
+let thirdPersonCamera = false;
 
 const help = document.getElementById("help");
 const helpTitle = document.getElementById("help-title");
@@ -183,6 +212,11 @@ const onKey = (pressed) => (event) => {
       break;
     case "KeyL":
       if (pressed) togglePointerLock();
+      break;
+    case "KeyV":
+      if (pressed && !event.repeat) {
+        thirdPersonCamera = !thirdPersonCamera;
+      }
       break;
     default:
       break;
@@ -297,11 +331,230 @@ function animate() {
     Math.sin(player.pitch),
     -Math.cos(player.courseYaw) * Math.cos(player.pitch),
   );
-  camera.position.copy(player.position);
-  cameraTarget.copy(camera.position).addScaledVector(lookDirection, LOOK_AHEAD_DISTANCE);
+  const desiredFov = thirdPersonCamera ? THIRD_PERSON_FOV : FIRST_PERSON_FOV;
+  if (camera.fov !== desiredFov) {
+    camera.fov = desiredFov;
+    camera.updateProjectionMatrix();
+  }
+
+  if (thirdPersonCamera) {
+    updateThirdPersonCamera();
+  } else {
+    camera.position.copy(player.position);
+    cameraTarget.copy(camera.position).addScaledVector(lookDirection, LOOK_AHEAD_DISTANCE);
+  }
   camera.lookAt(cameraTarget);
 
   renderer.render(scene, camera);
+}
+
+function updateThirdPersonCamera() {
+  const localAvatarCenterY = player.position.y - (PLAYER_HEIGHT - AVATAR_BALL_RADIUS);
+  thirdPersonOffset.copy(lookDirection).normalize();
+  const playerGroundBase = terrainBaseForSphereAt(player.position.x, player.position.z, AVATAR_BALL_RADIUS);
+  thirdPersonTarget.set(
+    player.position.x,
+    Math.max(
+      player.position.y + THIRD_PERSON_TARGET_OFFSET_Y,
+      playerGroundBase + AVATAR_BALL_RADIUS + THIRD_PERSON_MIN_TARGET_OFFSET_Y,
+      localAvatarCenterY + AVATAR_BALL_RADIUS + 0.05,
+    ),
+    player.position.z,
+  );
+
+  const safeDistance = resolveThirdPersonCameraDistance();
+  camera.position.copy(player.position).addScaledVector(thirdPersonOffset, -safeDistance);
+  camera.position.y += THIRD_PERSON_HEIGHT + thirdPersonHeightLift;
+
+  const requiredGroundY = terrainBaseForSphereAt(
+    camera.position.x,
+    camera.position.z,
+    THIRD_PERSON_CAMERA_COLLISION_RADIUS,
+  );
+  if (camera.position.y < requiredGroundY + THIRD_PERSON_GROUND_CLEARANCE) {
+    camera.position.y = requiredGroundY + THIRD_PERSON_GROUND_CLEARANCE;
+  }
+  cameraTarget.copy(thirdPersonTarget);
+}
+
+function resolveThirdPersonCameraDistance() {
+  let bestSafeDistance = null;
+  let bestSafeLift = THIRD_PERSON_MAX_LIFT;
+
+  let distance = THIRD_PERSON_DISTANCE;
+  while (distance >= THIRD_PERSON_MIN_DISTANCE) {
+    for (let lift = 0; lift <= THIRD_PERSON_MAX_LIFT; lift += THIRD_PERSON_LIFT_STEP) {
+      const terrainSafeDistance = getThirdPersonTerrainSafeDistance(distance, lift);
+      if (terrainSafeDistance < THIRD_PERSON_MIN_FOLLOW_DISTANCE) {
+        continue;
+      }
+
+      thirdPersonCameraCandidate.copy(player.position).addScaledVector(thirdPersonOffset, -terrainSafeDistance);
+      thirdPersonCameraCandidate.y = player.position.y + THIRD_PERSON_HEIGHT + lift;
+      if (!isThirdPersonLineClearOfLocalAvatar(thirdPersonCameraCandidate)) {
+        continue;
+      }
+
+      if (isThirdPersonLineClearOfAvatars(thirdPersonCameraCandidate, thirdPersonTarget)) {
+        thirdPersonHeightLift = lift;
+        return terrainSafeDistance;
+      }
+
+      if (bestSafeDistance === null || terrainSafeDistance > bestSafeDistance) {
+        bestSafeDistance = terrainSafeDistance;
+        bestSafeLift = lift;
+      }
+    }
+
+    distance -= THIRD_PERSON_COLLISION_STEP;
+  }
+
+  if (bestSafeDistance !== null) {
+    thirdPersonHeightLift = bestSafeLift;
+    return bestSafeDistance;
+  }
+
+  thirdPersonHeightLift = THIRD_PERSON_MAX_LIFT;
+  return THIRD_PERSON_MIN_FOLLOW_DISTANCE;
+}
+
+function getThirdPersonTerrainSafeDistance(desiredDistance, lift) {
+  thirdPersonCameraCandidate.copy(player.position).addScaledVector(thirdPersonOffset, -desiredDistance);
+  thirdPersonCameraCandidate.y = player.position.y + THIRD_PERSON_HEIGHT + lift;
+
+  thirdPersonLine.subVectors(thirdPersonCameraCandidate, thirdPersonTarget);
+  const lineLength = thirdPersonLine.length();
+  if (lineLength === 0) {
+    return THIRD_PERSON_MIN_FOLLOW_DISTANCE;
+  }
+
+  thirdPersonLineDirection.copy(thirdPersonLine).normalize();
+  terrainRaycaster.set(thirdPersonTarget, thirdPersonLineDirection);
+  terrainRaycaster.near = THIRD_PERSON_RAYCAST_NEAR;
+  terrainRaycaster.far = lineLength;
+  const terrainIntersections = terrainRaycaster.intersectObject(terrain, false);
+
+  let safeDistance = lineLength;
+  if (
+    terrainIntersections.length > 0 &&
+    terrainIntersections[0].distance > THIRD_PERSON_RAYCAST_NEAR
+  ) {
+    safeDistance = Math.max(0, terrainIntersections[0].distance - THIRD_PERSON_RAYCAST_MARGIN);
+  }
+
+  const samples = THIRD_PERSON_OBSTRUCTION_STEPS * 2;
+  for (let i = 1; i <= samples; i += 1) {
+    const t = i / samples;
+    const sampleDistance = safeDistance * t;
+    thirdPersonLineSample.copy(thirdPersonLineDirection).multiplyScalar(sampleDistance).add(thirdPersonTarget);
+
+    const terrainY = terrainBaseForSphereAt(
+      thirdPersonLineSample.x,
+      thirdPersonLineSample.z,
+      THIRD_PERSON_CAMERA_COLLISION_RADIUS,
+    );
+    if (thirdPersonLineSample.y < terrainY + THIRD_PERSON_GROUND_CLEARANCE) {
+      return Math.max(THIRD_PERSON_MIN_FOLLOW_DISTANCE, sampleDistance - THIRD_PERSON_COLLISION_STEP);
+    }
+  }
+
+  return safeDistance;
+}
+
+function isThirdPersonCameraPlacementClear(cameraPos, targetPos) {
+  if (!isThirdPersonLineClearOfTerrain(cameraPos, targetPos)) {
+    return false;
+  }
+  if (!isThirdPersonLineClearOfAvatars(cameraPos, targetPos)) {
+    return false;
+  }
+  return true;
+}
+
+function isThirdPersonLineClearOfTerrain(cameraPos, targetPos) {
+  thirdPersonLine.subVectors(cameraPos, targetPos);
+  const lineLength = thirdPersonLine.length();
+  if (lineLength === 0) {
+    return true;
+  }
+
+  thirdPersonLineDirection.copy(thirdPersonLine).normalize();
+  terrainRaycaster.set(targetPos, thirdPersonLineDirection);
+  terrainRaycaster.near = THIRD_PERSON_RAYCAST_NEAR;
+  terrainRaycaster.far = lineLength;
+  const terrainIntersections = terrainRaycaster.intersectObject(terrain, false);
+  if (
+    terrainIntersections.length > 0 &&
+    terrainIntersections[0].distance < Math.max(0, lineLength - THIRD_PERSON_RAYCAST_MARGIN)
+  ) {
+    return false;
+  }
+
+  thirdPersonLine.subVectors(cameraPos, targetPos);
+  for (let i = 1; i <= THIRD_PERSON_OBSTRUCTION_STEPS; i += 1) {
+    const t = i / THIRD_PERSON_OBSTRUCTION_STEPS;
+    thirdPersonLineSample.copy(targetPos).addScaledVector(thirdPersonLine, t);
+
+    const terrainY = terrainBaseForSphereAt(
+      thirdPersonLineSample.x,
+      thirdPersonLineSample.z,
+      THIRD_PERSON_CAMERA_COLLISION_RADIUS,
+    );
+    if (thirdPersonLineSample.y < terrainY + THIRD_PERSON_GROUND_CLEARANCE) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isThirdPersonLineClearOfLocalAvatar(cameraPos) {
+  const localAvatarCenterY = player.position.y - (PLAYER_HEIGHT - AVATAR_BALL_RADIUS);
+  const localClearanceSq = Math.pow(
+    AVATAR_BALL_RADIUS + THIRD_PERSON_CAMERA_COLLISION_RADIUS + THIRD_PERSON_LOCAL_AVATAR_CLEARANCE,
+    2,
+  );
+  thirdPersonAvatarCenter.set(player.position.x, localAvatarCenterY, player.position.z);
+  return thirdPersonAvatarCenter.distanceToSquared(cameraPos) > localClearanceSq;
+}
+
+function isThirdPersonLineClearOfAvatars(cameraPos, targetPos) {
+  thirdPersonLine.subVectors(cameraPos, targetPos);
+  const lineLengthSq = thirdPersonLine.lengthSq();
+  if (lineLengthSq === 0) {
+    return true;
+  }
+
+  const clearanceSq = Math.pow(AVATAR_BALL_RADIUS + THIRD_PERSON_CAMERA_COLLISION_RADIUS + THIRD_PERSON_AVATAR_CLEARANCE, 2);
+
+  for (const [otherId, state] of net.playersById) {
+    if (otherId === net.playerId) {
+      continue;
+    }
+
+    const sample = sampleInterpolatedPosition(otherId) ?? state?.position;
+    if (!sample) {
+      continue;
+    }
+
+    const x = Number(sample.x) || 0;
+    const z = Number(sample.z) || 0;
+    const worldY = terrainBaseForSphereAt(x, z, AVATAR_BALL_RADIUS) + Math.max(0, Number(sample.y) || 0) + AVATAR_BALL_RADIUS;
+    thirdPersonAvatarCenter.set(x, worldY, z);
+
+    thirdPersonClosestPoint.subVectors(thirdPersonAvatarCenter, targetPos);
+    let projection = thirdPersonClosestPoint.dot(thirdPersonLine) / lineLengthSq;
+    projection = THREE.MathUtils.clamp(projection, 0, 1);
+
+    thirdPersonClosestPoint
+      .copy(targetPos)
+      .addScaledVector(thirdPersonLine, projection);
+
+    if (thirdPersonClosestPoint.distanceToSquared(thirdPersonAvatarCenter) <= clearanceSq) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 animate();
@@ -575,9 +828,15 @@ function syncLocalPlayerFromServer() {
 
 function syncRenderedPlayersFromServer() {
   for (const [playerId, state] of net.playersById) {
-    if (playerId === net.playerId) {
+    if (playerId === net.playerId && !thirdPersonCamera) {
+      const localAvatar = net.playerAvatarsById.get(playerId);
+      if (localAvatar) {
+        removePlayerAvatar(playerId);
+      }
       continue;
     }
+    const isLocalAvatar = playerId === net.playerId;
+    const avatar = getOrCreatePlayerAvatar(playerId);
 
     const sample = sampleInterpolatedPosition(playerId);
     const position = sample ?? state?.position;
@@ -590,7 +849,6 @@ function syncRenderedPlayersFromServer() {
     const z = Number(position.z) || 0;
     const terrainY = terrainBaseForSphereAt(x, z, AVATAR_BALL_RADIUS);
     const worldY = terrainY + Math.max(0, y);
-    const avatar = getOrCreatePlayerAvatar(playerId);
     avatar.root.position.set(x, worldY + AVATAR_BALL_RADIUS, z);
     updateAvatarRolling(avatar, state?.parachuteActive === true);
     const yaw = Number(state?.yaw) || 0;
@@ -604,6 +862,13 @@ function syncRenderedPlayersFromServer() {
     avatar.parachute.visible = state?.parachuteActive === true;
     applyAvatarAppearance(avatar, state?.avatar);
     updateAvatarLabel(avatar, state?.name);
+
+    if (isLocalAvatar) {
+      avatar.label.visible = false;
+      avatar.root.visible = true;
+    } else {
+      avatar.label.visible = true;
+    }
   }
 }
 
