@@ -15,6 +15,7 @@ const INPUT_BUTTON_FORWARD = 1 << 1;
 const INPUT_BUTTON_BACKWARD = 1 << 2;
 const INPUT_BUTTON_LEFT = 1 << 3;
 const INPUT_BUTTON_RIGHT = 1 << 4;
+const INPUT_BUTTON_FIRE = 1 << 5;
 const SIMULATION_CONFIG = {
   gravity: 24.0,
   jumpSpeed: 10.5,
@@ -34,8 +35,20 @@ const SIMULATION_CONFIG = {
   parachuteMaxHorizontalSpeed: 7.2,
   worldHalfExtent: 248.0,
   playerCollisionRadius: 0.75,
+  playerHealth: 150,
   playerCollisionRestitution: 0.93,
   playerCollisionIterations: 3,
+  weaponDamage: 20,
+  weaponRange: 250,
+  weaponCooldownSeconds: 0.2,
+  weaponMuzzleHeight: 0.68,
+  weaponTargetHeight: 0.75,
+  weaponTargetRadius: 0.85,
+  weaponSpreadRadians: 0.0032,
+  weaponOriginForwardOffset: 0,
+  weaponRespawnSeconds: 2.8,
+  botIdealRange: 24,
+  initialBotCount: 12,
 };
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const PORT = Number(process.env.PORT || 9000);
@@ -47,6 +60,31 @@ const DEV_RESTART_SHUTDOWN_GRACE_MS = 250;
 const QUIET_STARTUP_LOGS = process.env.QUIET_STARTUP_LOGS === "1";
 
 const world = new WorldState();
+seedInitialBots();
+
+function seedInitialBots() {
+  const seeder = typeof world.ensureInitialBots === "function"
+    ? world.ensureInitialBots
+    : typeof world.ensureInitialBotPopulation === "function"
+      ? world.ensureInitialBotPopulation
+      : null;
+  if (typeof seeder === "function") {
+    seeder.call(world, SIMULATION_CONFIG, SIMULATION_CONFIG.initialBotCount);
+    return;
+  }
+
+  const desiredBotCount = Number.isFinite(SIMULATION_CONFIG.initialBotCount)
+    ? Math.max(1, Math.floor(SIMULATION_CONFIG.initialBotCount))
+    : 3;
+  for (let i = 0; i < desiredBotCount; i += 1) {
+    const suffix = i + 1;
+    world.createPlayer(`bot-${suffix}`, SIMULATION_CONFIG, {
+      isBot: true,
+      name: `Bot ${suffix}`,
+      spawnOnGround: true,
+    });
+  }
+}
 
 const socketsByPlayerId = new Map();
 const lastSentPlayerStateById = new Map();
@@ -95,9 +133,14 @@ server.listen(PORT, HOST, () => {
 });
 
 const simulationTimer = setInterval(() => {
-  world.simulateTick(SIM_DT_SECONDS, SIMULATION_CONFIG);
-  broadcastReplicationUpdate();
-  broadcastCollisionEvents();
+  try {
+    world.simulateTick(SIM_DT_SECONDS, SIMULATION_CONFIG);
+    broadcastReplicationUpdate();
+    broadcastCollisionEvents();
+    broadcastCombatEvents();
+  } catch (error) {
+    console.error("[server] tick failed:", error);
+  }
 }, tickMs);
 
 let shuttingDown = false;
@@ -244,6 +287,19 @@ function broadcastCollisionEvents() {
   });
 }
 
+function broadcastCombatEvents() {
+  if (!Array.isArray(world.recentShots) || world.recentShots.length === 0) {
+    return;
+  }
+
+  broadcastJson({
+    type: "combat",
+    tick: world.tick,
+    shots: world.recentShots,
+    hits: Array.isArray(world.recentHits) ? world.recentHits : [],
+  });
+}
+
 function broadcastJson(payload, options = {}) {
   const encoded = JSON.stringify(payload);
   for (const [playerId, connection] of socketsByPlayerId) {
@@ -354,6 +410,7 @@ function parseInputMessage(message) {
   const backward = (buttonsBitmask & INPUT_BUTTON_BACKWARD) !== 0 ? 1 : 0;
   const left = (buttonsBitmask & INPUT_BUTTON_LEFT) !== 0 ? 1 : 0;
   const right = (buttonsBitmask & INPUT_BUTTON_RIGHT) !== 0 ? 1 : 0;
+  const fireRequested = (buttonsBitmask & INPUT_BUTTON_FIRE) !== 0;
 
   return {
     moveX: right - left,
@@ -361,6 +418,7 @@ function parseInputMessage(message) {
     yaw: typeof message.yaw === "number" ? message.yaw : 0,
     pitch: typeof message.pitch === "number" ? message.pitch : 0,
     jumpRequested: (buttonsBitmask & INPUT_BUTTON_JUMP) !== 0,
+    fireRequested,
   };
 }
 

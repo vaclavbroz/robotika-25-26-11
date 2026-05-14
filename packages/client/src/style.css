@@ -23,6 +23,92 @@ canvas {
   pointer-events: none;
 }
 
+#combat-hud {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  width: min(280px, calc(100vw - 24px));
+  padding: 10px 12px;
+  border-radius: 10px;
+  pointer-events: none;
+  background: rgba(8, 14, 24, 0.6);
+  border: 1px solid rgba(180, 216, 255, 0.25);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.26);
+  color: #eef3ff;
+  font-size: 13px;
+  backdrop-filter: blur(4px);
+  z-index: 5;
+}
+
+#combat-hud.combat-hud-dead {
+  border-color: rgba(255, 104, 104, 0.55);
+  background: rgba(52, 16, 16, 0.52);
+}
+
+#combat-summary {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+#combat-health {
+  font-weight: 700;
+}
+
+#hp-value {
+  color: #9be37a;
+}
+
+#combat-kd {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+#combat-kd-label {
+  opacity: 0.7;
+}
+
+#hp-roster {
+  margin-bottom: 8px;
+  white-space: pre-line;
+  color: #d9e4ff;
+  max-height: 120px;
+  overflow: hidden;
+  opacity: 0.88;
+  line-height: 1.25;
+}
+
+#damage-feed {
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 4px;
+  max-height: 120px;
+  overflow: hidden;
+}
+
+.damage-line {
+  font-size: 12px;
+  line-height: 1.2;
+  color: #d6e7ff;
+}
+
+.damage-line-outgoing {
+  color: #8de28a;
+}
+
+.damage-line-incoming {
+  color: #f79b9b;
+}
+
+.damage-line-kill {
+  font-weight: 700;
+  color: #ffd166 !important;
+}
+
 #crosshair {
   position: absolute;
   top: 50%;
@@ -32,6 +118,7 @@ canvas {
   line-height: 1;
   opacity: 0.8;
   text-shadow: 0 0 8px rgba(255, 255, 255, 0.6);
+  transition: transform 80ms linear, color 80ms linear;
 }
 
 #dev-overlay {

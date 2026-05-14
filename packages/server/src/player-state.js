@@ -13,6 +13,15 @@ export class PlayerState {
     yaw,
     pitch,
     avatar,
+    isBot,
+    isDead,
+    health,
+    kills,
+    deaths,
+    respawnIn,
+    shootCooldownRemaining,
+    fireRequested,
+    botState,
   }) {
     this.playerId = playerId;
     this.position = { ...position };
@@ -26,26 +35,59 @@ export class PlayerState {
     this.moveZ = moveZ;
     this.yaw = yaw;
     this.pitch = pitch;
+    this.isBot = Boolean(isBot);
+    this.isDead = Boolean(isDead);
+    this.health = Number.isFinite(health) ? health : 150;
+    this.kills = Number.isFinite(kills) ? kills : 0;
+    this.deaths = Number.isFinite(deaths) ? deaths : 0;
+    this.respawnIn = Number.isFinite(respawnIn) ? Math.max(0, respawnIn) : 0;
     this.avatar = {
       color: normalizeAvatarColor(avatar?.color),
       pattern: sanitizeAvatarPattern(avatar?.pattern),
     };
+    this.shootCooldownRemaining = Number.isFinite(shootCooldownRemaining)
+      ? Math.max(0, shootCooldownRemaining)
+      : 0;
+    this.shootThisTick = false;
+    this.fireRequested = Boolean(fireRequested);
+    this.botState = {
+      nextThinkMs: 0,
+      targetPlayerId: null,
+      patrolYaw: Math.random() * Math.PI * 2,
+      moveTimer: 0,
+      moveDirectionX: Math.cos(Math.random() * Math.PI * 2),
+      moveDirectionZ: Math.sin(Math.random() * Math.PI * 2),
+      jumpChance: 0.001,
+      ...(botState && typeof botState === "object" ? botState : {}),
+    };
   }
 
-  static createInitial(playerId) {
+  static createInitial(playerId, options = {}) {
+    const isBot = options?.isBot === true;
     return new PlayerState({
       playerId,
       position: { x: 0, y: 0, z: 0 },
       velocity: { x: 0, y: 0, z: 0 },
       onGround: false,
       parachuteActive: false,
-      name: undefined,
+      name: options?.name,
       jumpRequested: false,
       jumpCooldownRemaining: 0,
       moveX: 0,
       moveZ: 0,
       yaw: 0,
       pitch: 0,
+      isBot,
+      isDead: false,
+      health: 150,
+      kills: 0,
+      deaths: 0,
+      respawnIn: 0,
+      shootCooldownRemaining: 0,
+      fireRequested: false,
+      botState: {
+        patrolYaw: Math.random() * Math.PI * 2,
+      },
       avatar: {
         color: "#3c74d4",
         pattern: "stripes",
@@ -74,6 +116,57 @@ export class PlayerState {
     this.jumpRequested = true;
   }
 
+  requestFire() {
+    this.fireRequested = true;
+  }
+
+  consumeShotRequest() {
+    if (!this.shootThisTick) {
+      return false;
+    }
+    this.shootThisTick = false;
+    return true;
+  }
+
+  applyDamage(amount) {
+    if (this.isDead || !Number.isFinite(amount) || amount <= 0) {
+      return false;
+    }
+    this.health = Math.max(0, this.health - amount);
+    if (this.health <= 0) {
+      this.isDead = true;
+      this.deaths += 1;
+      this.velocity.x = 0;
+      this.velocity.y = 0;
+      this.velocity.z = 0;
+      this.onGround = true;
+      this.parachuteActive = false;
+      this.moveX = 0;
+      this.moveZ = 0;
+      this.fireRequested = false;
+      this.shootThisTick = false;
+      return true;
+    }
+    return false;
+  }
+
+  resetForRespawn(config) {
+    this.isDead = false;
+    this.health = Number.isFinite(config?.playerHealth) && config.playerHealth > 0
+      ? config.playerHealth
+      : 150;
+    this.respawnIn = 0;
+    this.velocity.x = 0;
+    this.velocity.y = 0;
+    this.velocity.z = 0;
+    this.onGround = true;
+    this.parachuteActive = false;
+    this.moveX = 0;
+    this.moveZ = 0;
+    this.jumpRequested = false;
+    this.fireRequested = false;
+  }
+
   applyInput(input) {
     this.yaw = normalizeAngle(input.yaw);
     this.pitch = clamp(input.pitch, -Math.PI / 2, Math.PI / 2);
@@ -89,9 +182,31 @@ export class PlayerState {
     if (input.jumpRequested) {
       this.requestJump();
     }
+    if (input.fireRequested) {
+      this.requestFire();
+    }
   }
 
   simulateTick(dtSeconds, config) {
+    this.shootThisTick = false;
+    this.shootCooldownRemaining = Math.max(0, this.shootCooldownRemaining - dtSeconds);
+    if (this.fireRequested && !this.isDead && this.shootCooldownRemaining <= 0) {
+      this.shootThisTick = true;
+      this.shootCooldownRemaining = Number(config.weaponCooldownSeconds) || 0.2;
+    }
+    this.fireRequested = false;
+
+    if (this.isDead) {
+      this.moveX = 0;
+      this.moveZ = 0;
+      this.velocity.x = 0;
+      this.velocity.z = 0;
+      this.velocity.y = 0;
+      this.onGround = true;
+      this.parachuteActive = false;
+      return;
+    }
+
     const control = this.parachuteActive
       ? config.parachuteAirControl
       : this.onGround
@@ -173,6 +288,11 @@ export class PlayerState {
       velocity: this.velocity,
       onGround: this.onGround,
       parachuteActive: this.parachuteActive,
+      isBot: this.isBot,
+      isDead: this.isDead,
+      health: this.health,
+      kills: this.kills,
+      deaths: this.deaths,
       name: this.name,
       yaw: this.yaw,
       pitch: this.pitch,
